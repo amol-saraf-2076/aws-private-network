@@ -1,0 +1,11 @@
+tests:
+  image: python:3.12-slim
+  script:
+    - python -m unittest -v
+terraform:
+  image:
+    name: hashicorp/terraform:1.10.5
+    entrypoint: [""]
+  script:
+    - terraform init -backend=false
+    - terraform validate
