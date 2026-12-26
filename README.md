@@ -1,27 +1,75 @@
-# Private AWS network with an S3 gateway endpoint
+# AWS private network for S3 artifact reads
 
-Two application subnets use separate availability zones in Mumbai by default. Both use a dedicated route table. The design omits NAT and internet gateways. A gateway endpoint gives the subnets a route to regional S3.
+Run workloads in two availability zones without adding a NAT gateway or an internet gateway. Both subnets share one route table. An S3 gateway endpoint permits `GetObject` for a bucket and optional folder you choose.
 
 ```mermaid
 flowchart TD
   A[App subnet A] --> R[Private route table]
   B[App subnet B] --> R
   R --> E[S3 gateway endpoint]
-  E --> S[Regional S3 artifact bucket]
+  E --> S[Regional artifact bucket]
 ```
 
-## Validate
+## Use the module
 
-    python -m unittest -v
-    terraform init -backend=false
-    terraform validate
+Requires Terraform 1.6+, AWS provider 5.x and two available zones in a commercial AWS region. Clone the repository into a directory called `network` beside your root configuration. Replace the example bucket with an existing bucket in the same region.
 
-The Python tests check CIDR containment, overlap and zone indexes against networks.json. Terraform 1.6+ needs provider registry access for initialization. CI includes a separate Terraform validation job.
+```hcl
+provider "aws" {
+  region = "ap-south-1"
+}
 
-## Review a plan
+module "artifacts" {
+  source        = "../network"
+  bucket_name   = "example-lab-artifacts"
+  object_prefix = "builds/prod/"
+  tags          = { Project = "artifact-reader" }
+}
 
-Replace the example bucket ARN in main.tf with your own regional bucket path. With sandbox AWS credentials, run `terraform plan`. Expect a VPC, two subnets, one route table, two associations and one endpoint. No bucket or instance is created. Review network overlap with any peered networks before deployment.
+output "subnets" {
+  value = module.artifacts.private_subnets
+}
+```
 
-The endpoint restricts requests to object reads on the specified path. Callers still need appropriate access. If an object fetch fails, check the subnet association, S3 prefix list route, bucket region, endpoint policy, identity permissions and any encryption key permissions. A list operation falls outside this endpoint policy.
+Run `terraform init` and `terraform plan` in the calling directory. Expect seven resources including two subnet associations. No bucket, instance or IAM role is created. Check for overlap with connected networks before applying.
 
-If you deploy in a disposable account, remove dependent workloads first and review `terraform plan -destroy` before running `terraform destroy`. Keep state private.
+## Inputs
+
+| Name | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| bucket_name | string | required | Regional S3 bucket name |
+| object_prefix | string | empty | Relative folder ending in /, empty allows reads across the bucket |
+| vpc_cidr | string | null | Default 10.42.0.0/16 with 10.42.10.0/24 and 10.42.20.0/24. An explicit /16–/24 uses the first two subnets with four additional prefix bits |
+| tags | map(string) | {} | Resource tags. Subnet Name tags use app-a and app-b |
+
+## Outputs
+
+| Name | Value |
+| --- | --- |
+| vpc_id | VPC ID |
+| private_subnets | Map from app-a and app-b to subnet IDs |
+| route_table_id | Shared private route table ID |
+| s3_endpoint_id | S3 gateway endpoint ID |
+
+## Access and troubleshooting
+
+The endpoint policy restricts traffic through this endpoint. It does not grant caller permissions or restrict other routes into the bucket. Bucket listing and writes are excluded. Test with a known object key. For an access error, check the route table association, S3 prefix list, region, identity and bucket policies, and KMS permissions for encrypted objects.
+
+## Test and contribute
+
+From this checkout, run the following with Python 3 and Terraform 1.7+ for provider mocking. Provider installation requires registry connectivity.
+
+```sh
+python -m unittest -v
+terraform init -backend=false
+terraform validate
+terraform test
+```
+
+The Python tests check the bundled CIDRs. Mock plans check zone separation, public IP settings, endpoint permissions and custom subnet allocation. Include a regression test with behavior changes. Remove account identifiers and state from bug reports.
+
+## Migration from the standalone lab
+
+Move provider configuration and default tags to the caller. Replace the region variable with the caller's provider region and supply the bucket name. Leave vpc_cidr unset to preserve the sample ranges. Moving existing resources into a child module changes their state addresses. Back up state, map each resource to its new module address with moved blocks and review the plan for replacements before applying.
+
+[MIT license](LICENSE) · [GitLab project](https://gitlab.com/amol-saraf-2076/aws-private-network)
