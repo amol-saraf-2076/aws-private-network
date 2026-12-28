@@ -1,75 +1,145 @@
-# AWS private network for S3 artifact reads
+# AWS Private Network for S3 Artifact Reads
 
-Run workloads in two availability zones without adding a NAT gateway or an internet gateway. Both subnets share one route table. An S3 gateway endpoint permits `GetObject` for a bucket and optional folder you choose.
+[![Terraform](https://img.shields.io/badge/Terraform-%3E%3D1.6-623CE4?logo=terraform)](https://www.terraform.io/)
+[![AWS Provider](https://img.shields.io/badge/AWS%20Provider-5.x-FF9900?logo=amazonaws)](https://registry.terraform.io/providers/hashicorp/aws/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+A small, reusable Terraform module that provisions an AWS VPC with two private application subnets in separate Availability Zones and an S3 gateway VPC endpoint. The endpoint policy allows `s3:GetObject` only for the configured bucket and optional object prefix.
+
+The module is intentionally focused: it creates no Internet Gateway, NAT Gateway, EC2 instance, S3 bucket, IAM role, or security group.
+
+## Architecture
 
 ```mermaid
 flowchart TD
-  A[App subnet A] --> R[Private route table]
-  B[App subnet B] --> R
-  R --> E[S3 gateway endpoint]
-  E --> S[Regional artifact bucket]
+  A[Private app subnet A] --> R[Shared route table]
+  B[Private app subnet B] --> R
+  R --> E[S3 gateway VPC endpoint]
+  E --> S[Existing regional S3 bucket]
 ```
 
-## Use the module
+Both subnets use the same route table. The S3 gateway endpoint adds the service route; this module does not add a default route to the internet.
 
-Requires Terraform 1.6+, AWS provider 5.x and two available zones in a commercial AWS region. Clone the repository into a directory called `network` beside your root configuration. Replace the example bucket with an existing bucket in the same region.
+## Features
+
+- One VPC and two private subnets across two available Availability Zones.
+- No automatic public IPv4 assignment on the subnets.
+- One shared route table and an S3 gateway VPC endpoint.
+- Endpoint policy scoped to `s3:GetObject` for one existing bucket and optional prefix.
+- Optional custom IPv4 VPC CIDR and common resource tags.
+- Terraform plan tests with a mocked AWS provider, plus Python tests for the bundled CIDR layout.
+
+## Requirements
+
+| Component | Requirement |
+| --- | --- |
+| Terraform | 1.6 or later for module use; 1.7 or later to run the mocked Terraform tests |
+| AWS provider | 5.x |
+| AWS region | Commercial AWS region with at least two available Availability Zones |
+| S3 bucket | Existing bucket in the same region as the VPC endpoint |
+
+The caller must configure AWS credentials and an AWS provider. The module does not create or manage the S3 bucket.
+
+## Usage
+
+The module is published in the [Terraform Registry](https://registry.terraform.io/modules/amol-saraf-2076/private-network/aws). Pin a version in your root configuration:
 
 ```hcl
+terraform {
+  required_version = ">= 1.6.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+
 provider "aws" {
   region = "ap-south-1"
 }
 
-module "artifacts" {
-  source        = "../network"
+module "private_network" {
+  source  = "amol-saraf-2076/private-network/aws"
+  version = "1.0.0"
+
   bucket_name   = "example-lab-artifacts"
   object_prefix = "builds/prod/"
-  tags          = { Project = "artifact-reader" }
+
+  tags = {
+    Project     = "artifact-reader"
+    Environment = "production"
+    ManagedBy   = "Terraform"
+  }
 }
 
-output "subnets" {
-  value = module.artifacts.private_subnets
+output "vpc_id" {
+  value = module.private_network.vpc_id
+}
+
+output "private_subnets" {
+  value = module.private_network.private_subnets
 }
 ```
 
-Run `terraform init` and `terraform plan` in the calling directory. Expect seven resources including two subnet associations. No bucket, instance or IAM role is created. Check for overlap with connected networks before applying.
+Then run:
+
+```sh
+terraform init
+terraform fmt -check
+terraform validate
+terraform plan
+```
+
+Review the plan and confirm the CIDR ranges do not overlap with connected networks before applying.
 
 ## Inputs
 
-| Name | Type | Default | Purpose |
+| Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| bucket_name | string | required | Regional S3 bucket name |
-| object_prefix | string | empty | Relative folder ending in /, empty allows reads across the bucket |
-| vpc_cidr | string | null | Default 10.42.0.0/16 with 10.42.10.0/24 and 10.42.20.0/24. An explicit /16–/24 uses the first two subnets with four additional prefix bits |
-| tags | map(string) | {} | Resource tags. Subnet Name tags use app-a and app-b |
+| `bucket_name` | `string` | Required | Name of an existing S3 bucket in the VPC's region. Supply the bucket name, not an ARN or URL. |
+| `object_prefix` | `string` | `""` | Optional relative key prefix ending in `/`, such as `builds/prod/`. Empty string permits object reads across the bucket through this endpoint. |
+| `vpc_cidr` | `string` | `null` | Optional aligned IPv4 network from /16 through /24. If omitted, the bundled `10.42.0.0/16` layout is used. For a custom CIDR, two subnets are derived using four additional prefix bits. |
+| `tags` | `map(string)` | `{}` | Tags applied to the VPC, subnets, route table, and endpoint. Subnet `Name` tags are set to `app-a` and `app-b`. |
 
 ## Outputs
 
-| Name | Value |
+| Name | Description |
 | --- | --- |
-| vpc_id | VPC ID |
-| private_subnets | Map from app-a and app-b to subnet IDs |
-| route_table_id | Shared private route table ID |
-| s3_endpoint_id | S3 gateway endpoint ID |
+| `vpc_id` | ID of the VPC. |
+| `private_subnets` | Map of `app-a` and `app-b` to subnet IDs. |
+| `route_table_id` | ID of the shared route table. |
+| `s3_endpoint_id` | ID of the S3 gateway VPC endpoint. |
 
-## Access and troubleshooting
+## Security and access boundaries
 
-The endpoint policy restricts traffic through this endpoint. It does not grant caller permissions or restrict other routes into the bucket. Bucket listing and writes are excluded. Test with a known object key. For an access error, check the route table association, S3 prefix list, region, identity and bucket policies, and KMS permissions for encrypted objects.
+The endpoint policy limits requests that traverse this endpoint to `s3:GetObject` on the configured bucket/prefix. It is an additional authorization layer, not a grant of access by itself.
 
-## Test and contribute
+Workloads still need suitable identity-based IAM permissions. The S3 bucket policy must also allow the request, and objects encrypted with a customer-managed KMS key require the appropriate KMS permissions. This endpoint policy does not prevent access to the bucket through other network paths or endpoints.
 
-From this checkout, run the following with Python 3 and Terraform 1.7+ for provider mocking. Provider installation requires registry connectivity.
+The module creates no compute resources or IAM identities. Review the endpoint policy, caller IAM policy, bucket policy, and KMS key policy together before production use.
+
+## Testing
+
+Run the tests from the repository root:
 
 ```sh
 python -m unittest -v
 terraform init -backend=false
+terraform fmt -check -recursive
 terraform validate
 terraform test
 ```
 
-The Python tests check the bundled CIDRs. Mock plans check zone separation, public IP settings, endpoint permissions and custom subnet allocation. Include a regression test with behavior changes. Remove account identifiers and state from bug reports.
+The Python tests check the bundled network ranges for containment, overlap, and expected subnet indexes. The Terraform tests use a mocked AWS provider to check subnet placement, public-IP settings, endpoint policy scope, custom CIDR allocation, and invalid prefix rejection. No AWS account or deployed infrastructure is required for these tests; provider installation requires registry connectivity.
 
-## Migration from the standalone lab
+GitHub Actions runs the Python and Terraform checks on pushes and pull requests.
 
-Move provider configuration and default tags to the caller. Replace the region variable with the caller's provider region and supply the bucket name. Leave vpc_cidr unset to preserve the sample ranges. Moving existing resources into a child module changes their state addresses. Back up state, map each resource to its new module address with moved blocks and review the plan for replacements before applying.
+## Contributing
 
-[MIT license](LICENSE) · [GitLab project](https://gitlab.com/amol-saraf-2076/aws-private-network)
+Bug reports and pull requests are welcome. Please include a focused description, test any behavior changes, and never commit credentials, Terraform state, account identifiers, or other sensitive environment data. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Released under the [MIT License](LICENSE).
